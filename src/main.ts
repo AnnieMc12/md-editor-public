@@ -1,0 +1,425 @@
+import './style.css'
+import { registerSW } from 'virtual:pwa-register'
+import { openSearchPanel } from '@codemirror/search'
+import { createEditor, setDoc, countWords } from './editor'
+import { loadSettings, saveSettings, applySettings, defaultSettings, type Settings, type StorageMode } from './settings'
+import type { StorageProvider, OpenedFile } from './storage/provider'
+import { FsProvider, fsSupported } from './storage/fsaccess'
+import { WebdavProvider, type DavEntry } from './storage/webdav'
+import { saveDraft, loadDraft, clearDraft, sweepDrafts } from './storage/drafts'
+
+registerSW({ immediate: true })
+
+let settings = loadSettings()
+applySettings(settings)
+
+// ---------- overlay helpers ----------
+
+const overlay = document.getElementById('overlay') as HTMLDivElement
+const overlayPanel = document.getElementById('overlay-panel') as HTMLDivElement
+let closeOverlay: (() => void) | null = null
+
+function showOverlay(content: HTMLElement, onClose?: () => void, refocus = true): void {
+  // Settle any overlay already open so its awaiting promise resolves —
+  // otherwise e.g. Ctrl+, during the file picker would strand the pick.
+  closeOverlay?.()
+  overlayPanel.replaceChildren(content)
+  overlay.hidden = false
+  closeOverlay = () => {
+    overlay.hidden = true
+    overlayPanel.replaceChildren()
+    closeOverlay = null
+    onClose?.()
+    // refocus=false for the folder picker: focusing the editor between
+    // navigation steps pops the Android keyboard over the next listing.
+    if (refocus) view.focus()
+  }
+}
+
+overlay.addEventListener('mousedown', e => {
+  if (e.target === overlay) closeOverlay?.()
+})
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && closeOverlay) {
+    e.preventDefault()
+    closeOverlay()
+  }
+})
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, children: (Node | string)[] = []
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag)
+  Object.assign(node, props)
+  node.append(...children)
+  return node
+}
+
+function pickEntry(subPath: string, entries: DavEntry[], atRoot: boolean): Promise<DavEntry | 'up' | null> {
+  return new Promise(resolve => {
+    let result: DavEntry | 'up' | null = null
+    const items: HTMLLIElement[] = []
+    if (!atRoot) {
+      items.push(el('li', { className: 'dir', onclick: () => { result = 'up'; closeOverlay?.() } }, ['‹ up one level']))
+    }
+    for (const entry of entries) {
+      items.push(el('li', {
+        className: entry.dir ? 'dir' : '',
+        onclick: () => { result = entry; closeOverlay?.() }
+      }, [entry.dir ? entry.name + '/' : entry.name]))
+    }
+    const here = subPath ? `${settings.davFolder}/${subPath}` : settings.davFolder
+    const content = el('div', {}, [
+      el('h2', {}, [`Open — ${here}`]),
+      items.length
+        ? el('ul', { className: 'file-list' }, items)
+        : el('p', { className: 'overlay-note' }, ['Nothing in this folder yet.'])
+    ])
+    showOverlay(content, () => resolve(result), false)
+  })
+}
+
+function promptName(title: string): Promise<string | null> {
+  return new Promise(resolve => {
+    let result: string | null = null
+    const input = el('input', { className: 'wide', placeholder: 'name.md' })
+    const form = el('div', {}, [
+      el('h2', {}, [title]),
+      el('div', { className: 'field' }, [el('label', {}, ['File name']), input]),
+      el('div', { className: 'panel-buttons' }, [
+        el('button', { textContent: 'Cancel', onclick: () => closeOverlay?.() }),
+        el('button', {
+          textContent: 'Create',
+          onclick: () => {
+            if (input.value.trim()) { result = input.value.trim(); closeOverlay?.() }
+          }
+        })
+      ])
+    ])
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && input.value.trim()) { result = input.value.trim(); closeOverlay?.() }
+    })
+    showOverlay(form, () => resolve(result))
+    input.focus()
+  })
+}
+
+// ---------- storage provider ----------
+// Default is capability detection (File System Access API present → local
+// files), overridable per device in Settings — newer Android Chromium exposes
+// the API too, but on the phone the right path is Nextcloud.
+
+function makeProvider(): StorageProvider {
+  const mode = settings.storageMode
+  if (mode === 'local' && !fsSupported()) {
+    alert('This browser cannot open local files directly — using Nextcloud instead.')
+  }
+  const useLocal = fsSupported() && (mode === 'local' || mode === 'auto')
+  return useLocal
+    ? new FsProvider()
+    : new WebdavProvider(() => settings, {
+        pickEntry,
+        promptName: sub => promptName(`New file in ${sub ? `${settings.davFolder}/${sub}` : settings.davFolder}`)
+      })
+}
+
+let provider: StorageProvider = makeProvider()
+
+// ---------- editor + status bar ----------
+
+const wordcountEl = document.getElementById('wordcount')!
+const filenameEl = document.getElementById('filename')!
+const savestateEl = document.getElementById('savestate')!
+
+let dirty = false
+let saveTimer: number | undefined
+let draftTimer: number | undefined
+let saving = false
+let savePending = false
+
+let wordTimer: number | undefined
+
+const view = createEditor(document.getElementById('editor')!, v => {
+  // Debounced: serializing the whole document and regex-counting it on every
+  // keystroke gets expensive at manuscript length, especially on the phone.
+  clearTimeout(wordTimer)
+  wordTimer = window.setTimeout(() => {
+    wordcountEl.textContent = `${countWords(view.state.doc.toString())} words`
+  }, 250)
+  if (provider.hasFile()) {
+    dirty = true
+    savestateEl.textContent = 'unsaved'
+    // Draft safety net on its own short debounce — not per keystroke, since
+    // localStorage writes are synchronous.
+    clearTimeout(draftTimer)
+    draftTimer = window.setTimeout(() => {
+      // The file may have been saved or switched since this was scheduled —
+      // writing a draft then would leave a stale one that later triggers a
+      // spurious recovery prompt.
+      if (!dirty) return
+      const key = provider.fileKey()
+      if (key) saveDraft(key, view.state.doc.toString())
+    }, 500)
+    clearTimeout(saveTimer)
+    saveTimer = window.setTimeout(() => void flush(), 2500)
+  }
+})
+
+async function flush(): Promise<void> {
+  clearTimeout(saveTimer)
+  if (!provider.hasFile()) return
+  if (saving) {
+    savePending = true
+    return
+  }
+  if (!dirty) return
+  const p = provider
+  const text = view.state.doc.toString()
+  saving = true
+  savestateEl.textContent = 'saving…'
+  try {
+    await p.save(text)
+    // The file may have been switched, or more typing may have arrived, while
+    // the save was in flight — only then is the state NOT clean.
+    if (p === provider && view.state.doc.toString() === text) {
+      dirty = false
+      const key = p.fileKey()
+      if (key) clearDraft(key)
+      const t = new Date()
+      savestateEl.textContent = `saved ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`
+    } else if (p === provider) {
+      savestateEl.textContent = 'unsaved'
+      saveTimer = window.setTimeout(() => void flush(), 2500)
+    }
+  } catch (err) {
+    if (p === provider) savestateEl.textContent = 'save failed — draft kept locally'
+    console.error(err)
+  } finally {
+    saving = false
+    if (savePending) {
+      savePending = false
+      void flush()
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden') return
+  // Last reliable moment before the OS may kill the page (common for
+  // backgrounded mobile PWAs): write the draft synchronously — the 500ms
+  // debounce may not have fired — then start the real save.
+  if (dirty && provider.hasFile()) {
+    const key = provider.fileKey()
+    if (key) saveDraft(key, view.state.doc.toString())
+  }
+  void flush()
+})
+window.addEventListener('blur', () => void flush())
+
+// ---------- open / new ----------
+
+function adoptFile(file: OpenedFile): void {
+  let text = file.text
+  const draft = loadDraft(file.key)
+  let recovered = false
+  if (draft && draft.text !== file.text) {
+    // Deliberately not gated on timestamps: draft.ts is this device's clock,
+    // file.lastModified may be the server's — they aren't comparable. The
+    // text difference is the real signal; the first line lets the user judge.
+    const firstLine = (draft.text.split('\n').find(l => l.trim()) ?? '(empty)').slice(0, 80)
+    recovered = confirm(
+      `An unsaved local draft of ${file.name} (from ${new Date(draft.ts).toLocaleString()}) differs from the file. It starts:\n\n` +
+      `“${firstLine}”\n\n` +
+      `Recover the draft? (Cancel keeps the file's version and discards the draft.)`
+    )
+    if (recovered) text = draft.text
+    else clearDraft(file.key)
+  }
+  setDoc(view, text)
+  wordcountEl.textContent = `${countWords(text)} words`
+  filenameEl.textContent = file.name
+  filenameEl.classList.remove('linkish')
+  filenameEl.onclick = null
+  document.title = file.name
+  dirty = recovered
+  savestateEl.textContent = recovered ? 'recovered draft — unsaved' : ''
+  if (recovered) saveTimer = window.setTimeout(() => void flush(), 2500)
+  view.focus()
+}
+
+async function openFile(): Promise<void> {
+  // Text typed before any file exists is persisted nowhere — don't wipe it silently.
+  if (!provider.hasFile() && view.state.doc.length > 0 &&
+      !confirm('Discard the unsaved text in the editor?')) return
+  await flush()
+  // Fresh provider so storage-mode changes apply; only adopted on success,
+  // so a cancelled picker leaves the current file still saveable.
+  const candidate = makeProvider()
+  try {
+    const file = await candidate.open()
+    if (file) {
+      // The editor is focused and editable between picker steps — save any
+      // typing that happened mid-flow to the still-open old file first.
+      if (dirty && provider.hasFile()) await flush()
+      adoptFile(file)
+      provider = candidate
+    }
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err))
+  }
+}
+
+async function newFile(): Promise<void> {
+  await flush()
+  // Text typed before any file exists becomes the new file's content
+  // instead of being blanked.
+  const carried = !provider.hasFile() && view.state.doc.length > 0
+    ? view.state.doc.toString()
+    : null
+  const candidate = makeProvider()
+  try {
+    const file = await candidate.create()
+    if (!file) return
+    if (carried) file.text = carried
+    adoptFile(file)
+    provider = candidate
+    if (carried) {
+      dirty = true
+      // The carried text exists only in memory until the save lands, and the
+      // file on disk/server is currently empty — net it immediately.
+      saveDraft(file.key, carried)
+      savestateEl.textContent = 'unsaved'
+      saveTimer = window.setTimeout(() => void flush(), 1000)
+    }
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err))
+  }
+}
+
+document.getElementById('btn-open')!.addEventListener('click', () => void openFile())
+document.getElementById('btn-new')!.addEventListener('click', () => void newFile())
+
+window.addEventListener('keydown', e => {
+  if (e.defaultPrevented) return // already handled (e.g. CodeMirror's own Ctrl+F)
+  const mod = e.ctrlKey || e.metaKey
+  if (!mod) return
+  const key = e.key.toLowerCase() // Caps Lock reports 'O', not 'o'
+  if (key === 'o') { e.preventDefault(); void openFile() }
+  else if (key === 's') { e.preventDefault(); void flush() }
+  else if (key === ',') { e.preventDefault(); openSettings() }
+  else if (key === 'f') { e.preventDefault(); openSearchPanel(view) }
+})
+
+// ---------- settings panel ----------
+
+function numField(label: string, value: number, step: number): [HTMLDivElement, HTMLInputElement] {
+  const input = el('input', { type: 'number', step: String(step), value: String(value) })
+  return [el('div', { className: 'field' }, [el('label', {}, [label]), input]), input]
+}
+
+function textField(label: string, value: string, placeholder = '', type = 'text'): [HTMLDivElement, HTMLInputElement] {
+  const input = el('input', { className: 'wide', type, value, placeholder })
+  return [el('div', { className: 'field' }, [el('label', {}, [label]), input]), input]
+}
+
+function openSettings(): void {
+  const [fsRow, fsIn] = numField('Font size (pt)', settings.fontSizePt, 0.5)
+  const [lhRow, lhIn] = numField('Line height', settings.lineHeight, 0.05)
+  const [inRow, inIn] = numField('First-line indent (cm)', settings.indentCm, 0.01)
+  const [mwRow, mwIn] = numField('Column width (cm)', settings.measureCm, 0.5)
+
+  const rows: HTMLElement[] = [el('h2', {}, ['Settings']), fsRow, lhRow, inRow, mwRow]
+
+  const modeSel = el('select', {}, (
+    [['auto', 'Automatic'], ['local', 'Local files'], ['nextcloud', 'Nextcloud']] as const
+  ).map(([value, label]) => el('option', { value, textContent: label, selected: settings.storageMode === value })))
+  rows.push(
+    el('h3', {}, ['Storage (this device)']),
+    el('div', { className: 'field' }, [el('label', {}, ['Files come from']), modeSel])
+  )
+
+  const [srvRow, srvIn] = textField('Server URL', settings.davServer, 'blank = this site')
+  const [usrRow, usrIn] = textField('Username', settings.davUser)
+  const [pwRow, pwIn] = textField('App password', settings.davPassword, '', 'password')
+  const [fldRow, fldIn] = textField('Folder', settings.davFolder)
+  const davIns = [srvIn, usrIn, pwIn, fldIn]
+  rows.push(el('h3', {}, ['Nextcloud']), srvRow, usrRow, pwRow, fldRow)
+
+  rows.push(
+    el('div', { className: 'panel-buttons' }, [
+      el('button', {
+        textContent: 'Reset typography',
+        onclick: () => {
+          const d = defaultSettings()
+          fsIn.value = String(d.fontSizePt); lhIn.value = String(d.lineHeight)
+          inIn.value = String(d.indentCm); mwIn.value = String(d.measureCm)
+        }
+      }),
+      el('button', {
+        textContent: 'Save',
+        onclick: () => {
+          const indentVal = Number(inIn.value)
+          settings = {
+            ...settings,
+            fontSizePt: Number(fsIn.value) || settings.fontSizePt,
+            lineHeight: Number(lhIn.value) || settings.lineHeight,
+            // 0 is a legitimate indent, NaN is not — don't persist junk input.
+            indentCm: Number.isFinite(indentVal) ? indentVal : settings.indentCm,
+            measureCm: Number(mwIn.value) || settings.measureCm,
+            storageMode: modeSel.value as StorageMode,
+            davServer: davIns[0].value.trim(),
+            davUser: davIns[1].value.trim(),
+            davPassword: davIns[2].value,
+            davFolder: davIns[3].value.trim() || 'Notes'
+          }
+          saveSettings(settings)
+          applySettings(settings)
+          closeOverlay?.()
+        }
+      })
+    ])
+  )
+  showOverlay(el('div', {}, rows))
+}
+
+document.getElementById('btn-settings')!.addEventListener('click', openSettings)
+
+view.focus()
+
+sweepDrafts(30)
+
+// A reload drops the open file; offer to restore the last one. On the
+// desktop path the browser may re-prompt for permission — that's why this
+// is a click, not automatic.
+void (async () => {
+  if (provider.hasFile() || !provider.lastFileLabel || !provider.reopenLast) return
+  const label = await provider.lastFileLabel()
+  if (!label || provider.hasFile()) return
+  filenameEl.textContent = `reopen ${label}`
+  filenameEl.classList.add('linkish')
+  filenameEl.onclick = async () => {
+    // Same guard as openFile: scratch typing is persisted nowhere.
+    if (view.state.doc.length > 0 &&
+        !confirm('Discard the unsaved text in the editor?')) return
+    try {
+      const file = await provider.reopenLast!()
+      if (file) {
+        adoptFile(file)
+      } else {
+        // Last file is gone (moved/deleted) or permission was declined —
+        // stop offering it.
+        filenameEl.textContent = 'no file'
+        filenameEl.classList.remove('linkish')
+        filenameEl.onclick = null
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err))
+    }
+  }
+})()
+
+if (import.meta.env.DEV) {
+  ;(window as unknown as Record<string, unknown>).__view = view
+  ;(window as unknown as Record<string, unknown>).__debug = () =>
+    ({ dirty, saving, savePending, hasFile: provider.hasFile() })
+}

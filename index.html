@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- interactive-widget: since Chrome 108 the Android keyboard OVERLAYS the
+       layout viewport by default, hiding the status bar and half the editor;
+       resizes-content restores the shrink-to-fit behaviour. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#1a1a1a">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <title>Editor</title>
+</head>
+<body>
+  <main id="editor"></main>
+  <footer id="statusbar">
+    <span id="wordcount">0 words</span>
+    <span id="filename">no file</span>
+    <span id="savestate"></span>
+    <nav id="actions">
+      <button id="btn-open" type="button">Open</button>
+      <button id="btn-new" type="button">New</button>
+      <button id="btn-settings" type="button" aria-label="Settings">&#9881;</button>
+    </nav>
+  </footer>
+  <div id="overlay" hidden>
+    <div id="overlay-panel"></div>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

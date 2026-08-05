@@ -1,0 +1,91 @@
+import type { OpenedFile, StorageProvider } from './provider'
+import { rememberHandle, latestHandle, removeHandle } from './handle-store'
+
+const MD_TYPES: FilePickerAcceptType[] = [
+  { description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown', '.txt'] } }
+]
+
+export function fsSupported(): boolean {
+  return 'showOpenFilePicker' in window
+}
+
+export class FsProvider implements StorageProvider {
+  private handle: FileSystemFileHandle | null = null
+  private id: string | null = null
+
+  private async adopt(handle: FileSystemFileHandle): Promise<OpenedFile> {
+    const file = await handle.getFile()
+    const id = await rememberHandle(handle)
+    this.handle = handle
+    this.id = id
+    return {
+      name: handle.name,
+      text: await file.text(),
+      lastModified: file.lastModified,
+      key: `fs:${id}`
+    }
+  }
+
+  async open(): Promise<OpenedFile | null> {
+    let handle: FileSystemFileHandle
+    try {
+      ;[handle] = await window.showOpenFilePicker({ types: MD_TYPES })
+    } catch {
+      return null // picker dismissed
+    }
+    return this.adopt(handle)
+  }
+
+  async create(): Promise<OpenedFile | null> {
+    let handle: FileSystemFileHandle
+    try {
+      handle = await window.showSaveFilePicker({ types: MD_TYPES, suggestedName: 'untitled.md' })
+    } catch {
+      return null
+    }
+    this.handle = handle
+    this.id = await rememberHandle(handle)
+    await this.save('')
+    return { name: handle.name, text: '', lastModified: Date.now(), key: `fs:${this.id}` }
+  }
+
+  async save(text: string): Promise<void> {
+    if (!this.handle) throw new Error('no file open')
+    if ((await this.handle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
+      if ((await this.handle.requestPermission({ mode: 'readwrite' })) !== 'granted') {
+        throw new Error('write permission denied')
+      }
+    }
+    const writable = await this.handle.createWritable()
+    await writable.write(text)
+    await writable.close()
+  }
+
+  hasFile(): boolean { return this.handle !== null }
+  fileKey(): string | null { return this.id ? `fs:${this.id}` : null }
+
+  async lastFileLabel(): Promise<string | null> {
+    return (await latestHandle())?.name ?? null
+  }
+
+  // Must be called from a user gesture: the browser may need to re-prompt
+  // for permission on the stored handle.
+  async reopenLast(): Promise<OpenedFile | null> {
+    const rec = await latestHandle()
+    if (!rec) return null
+    let perm = await rec.handle.queryPermission({ mode: 'readwrite' })
+    if (perm !== 'granted') perm = await rec.handle.requestPermission({ mode: 'readwrite' })
+    if (perm !== 'granted') return null
+    try {
+      return await this.adopt(rec.handle)
+    } catch (err) {
+      // File moved or deleted since: evict the dead record so the app stops
+      // offering it on every launch. (WebDAV twin does the same on 404.)
+      if (err instanceof DOMException && err.name === 'NotFoundError') {
+        await removeHandle(rec.id)
+        return null
+      }
+      throw err
+    }
+  }
+}
