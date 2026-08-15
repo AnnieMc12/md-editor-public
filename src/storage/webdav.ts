@@ -97,7 +97,26 @@ export class WebdavProvider implements StorageProvider {
       headers: this.headers(cfg, { Depth: '1', 'Content-Type': 'application/xml' }),
       body: PROPFIND_BODY
     })
-    if (!res.ok) throw new Error(`Nextcloud list failed (HTTP ${res.status})`)
+    if (!res.ok) {
+      // A bare status code is useless on a phone. The two statuses that
+      // actually happen here are misconfiguration, so say which field to fix:
+      // 404 is nearly always a folder (or user) that doesn't exist — both are
+      // path segments, and both are case-sensitive.
+      const where = subPath ? `${cfg.folder}/${subPath}` : cfg.folder
+      if (res.status === 404) {
+        throw new Error(
+          `Folder “${where}” not found on Nextcloud (HTTP 404) — check Folder and ` +
+          `Username in ⚙ Settings → Nextcloud. Both are case-sensitive.`
+        )
+      }
+      if (res.status === 401) {
+        throw new Error(
+          'Nextcloud rejected the login (HTTP 401) — check Username and App password ' +
+          'in ⚙ Settings → Nextcloud.'
+        )
+      }
+      throw new Error(`Nextcloud list failed (HTTP ${res.status})`)
+    }
     const xml = new DOMParser().parseFromString(await res.text(), 'application/xml')
     const selfPath = decodeURIComponent(new URL(url, location.origin).pathname).replace(/\/+$/, '')
     const entries: DavEntry[] = []

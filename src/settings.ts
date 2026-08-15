@@ -33,7 +33,10 @@ export function defaultSettings(): Settings {
     davServer: '',
     davUser: '',
     davPassword: '',
-    davFolder: 'Notes'
+    // Where the writing actually lives. A default of 'Notes' cost a
+    // reinstall's worth of confusion: the folder didn't exist, and the only
+    // symptom was a bare HTTP 404 on Open.
+    davFolder: 'Documents'
   }
 }
 

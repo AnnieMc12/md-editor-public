@@ -388,7 +388,9 @@ function openSettings(): void {
             davServer: davIns[0].value.trim(),
             davUser: davIns[1].value.trim(),
             davPassword: davIns[2].value,
-            davFolder: davIns[3].value.trim() || 'Notes'
+            // Blank falls back to the default rather than a second literal —
+            // the two drifting apart is how a folder nobody has gets saved.
+            davFolder: davIns[3].value.trim() || defaultSettings().davFolder
           }
           saveSettings(settings)
           applySettings(settings)
