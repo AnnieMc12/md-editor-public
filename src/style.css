@@ -132,6 +132,16 @@ button {
 }
 button:hover { color: var(--fg); border-color: var(--border); }
 
+button:disabled { opacity: 0.35; cursor: default; }
+button:disabled:hover { color: var(--muted); border-color: transparent; }
+
+/* Undo is the one button that gets hit in a hurry, on a phone, mid-panic. */
+#btn-undo:not(:disabled) { color: var(--fg); border-color: var(--border); }
+
+@media (pointer: coarse) {
+  #actions button { padding: 0.5em 0.75em; }
+}
+
 /* ---------- Overlay (settings / file list) ---------- */
 
 #overlay[hidden] { display: none; }

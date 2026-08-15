@@ -34,6 +34,12 @@ Autosave fires ~2.5 s after typing stops and on tab blur/hide. A local draft
 copy is kept in localStorage as a crash safety net; if the app opens a file and
 finds a newer local draft, it offers to recover it.
 
+Because autosave commits accidents just as fast as intentional edits, the
+status bar has an **Undo** button (greyed out when there is nothing to undo) —
+the phone has no Ctrl+Z. It undoes step by step, marks the file dirty and lets
+autosave write the restored text back. The undo history is per file: opening
+another file starts a fresh one, so undo can never pull text across files.
+
 ## Pointing the phone at Nextcloud
 
 1. In Nextcloud: **Personal settings → Security → Devices & sessions → Create
@@ -121,6 +127,7 @@ first-line indents. Dark theme only.
 
 | Key | Action |
 |---|---|
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo (or the status-bar **Undo** button) |
 | `Ctrl+O` | Open file |
 | `Ctrl+S` | Save now (autosave usually beats you to it) |
 | `Ctrl+F` | Find / replace |

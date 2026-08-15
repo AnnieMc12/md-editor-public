@@ -1,6 +1,6 @@
 import { EditorView, ViewPlugin, ViewUpdate, Decoration, DecorationSet, keymap, drawSelection, placeholder } from '@codemirror/view'
 import { EditorState, Range, type Extension } from '@codemirror/state'
-import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
+import { history, historyKeymap, defaultKeymap, undo, undoDepth } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { syntaxTree } from '@codemirror/language'
 import { search, searchKeymap } from '@codemirror/search'
@@ -151,6 +151,20 @@ export function createEditor(parent: HTMLElement, onChange: (view: EditorView) =
 // could resurrect file A's text inside file B and autosave it there).
 export function setDoc(view: EditorView, text: string): void {
   view.setState(EditorState.create({ doc: text, extensions: viewExtensions.get(view)! }))
+}
+
+// Undo, driven by the status-bar button: the phone has no Ctrl+Z, and with
+// autosave an accidental deletion reaches the file within seconds. Refocuses
+// so the tap doesn't cost the cursor. History is per-file (see setDoc), so
+// this can never pull text across a file boundary.
+export function undoEdit(view: EditorView): boolean {
+  const undone = undo(view)
+  view.focus()
+  return undone
+}
+
+export function undoAvailable(view: EditorView): boolean {
+  return undoDepth(view.state) > 0
 }
 
 export function countWords(text: string): number {

@@ -1,7 +1,7 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import { openSearchPanel } from '@codemirror/search'
-import { createEditor, setDoc, countWords } from './editor'
+import { createEditor, setDoc, countWords, undoEdit, undoAvailable } from './editor'
 import { loadSettings, saveSettings, applySettings, defaultSettings, type Settings, type StorageMode } from './settings'
 import type { StorageProvider, OpenedFile } from './storage/provider'
 import { FsProvider, fsSupported } from './storage/fsaccess'
@@ -130,6 +130,11 @@ let provider: StorageProvider = makeProvider()
 const wordcountEl = document.getElementById('wordcount')!
 const filenameEl = document.getElementById('filename')!
 const savestateEl = document.getElementById('savestate')!
+const undoBtn = document.getElementById('btn-undo') as HTMLButtonElement
+
+function syncUndo(): void {
+  undoBtn.disabled = !undoAvailable(view)
+}
 
 let dirty = false
 let saveTimer: number | undefined
@@ -140,6 +145,7 @@ let savePending = false
 let wordTimer: number | undefined
 
 const view = createEditor(document.getElementById('editor')!, v => {
+  syncUndo()
   // Debounced: serializing the whole document and regex-counting it on every
   // keystroke gets expensive at manuscript length, especially on the phone.
   clearTimeout(wordTimer)
@@ -236,6 +242,8 @@ function adoptFile(file: OpenedFile): void {
     else clearDraft(file.key)
   }
   setDoc(view, text)
+  // Fresh state, so the history is empty again.
+  syncUndo()
   wordcountEl.textContent = `${countWords(text)} words`
   filenameEl.textContent = file.name
   filenameEl.classList.remove('linkish')
@@ -298,6 +306,16 @@ async function newFile(): Promise<void> {
 
 document.getElementById('btn-open')!.addEventListener('click', () => void openFile())
 document.getElementById('btn-new')!.addEventListener('click', () => void newFile())
+
+// pointerdown default = blur the editor, which on Android also drops the
+// keyboard and the cursor position; suppress it so undo is a pure edit.
+undoBtn.addEventListener('pointerdown', e => e.preventDefault())
+undoBtn.addEventListener('click', () => {
+  undoEdit(view)
+  // undoEdit's document change re-runs this via onChange, but not when there
+  // was nothing left to undo.
+  syncUndo()
+})
 
 window.addEventListener('keydown', e => {
   if (e.defaultPrevented) return // already handled (e.g. CodeMirror's own Ctrl+F)
