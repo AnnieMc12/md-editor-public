@@ -7,6 +7,9 @@ export interface Settings {
   lineHeight: number
   indentCm: number
   measureCm: number
+  // Height of a blank separator line, in em of the editor font. Zero looked
+  // manuscript-pure but made paragraph breaks indistinguishable from wraps.
+  paraGapEm: number
   storageMode: StorageMode
   // WebDAV (phone path) — server '' means same origin as the PWA.
   davServer: string
@@ -29,6 +32,7 @@ export function defaultSettings(): Settings {
     lineHeight: 1.15,
     indentCm: 1.27,
     measureCm: 16,
+    paraGapEm: 0.5,
     storageMode: 'auto',
     davServer: '',
     davUser: '',
@@ -64,4 +68,5 @@ export function applySettings(s: Settings): void {
   r.setProperty('--line-height', String(s.lineHeight))
   r.setProperty('--indent', `${s.indentCm}cm`)
   r.setProperty('--measure', `${s.measureCm}cm`)
+  r.setProperty('--para-gap', `${s.paraGapEm}em`)
 }

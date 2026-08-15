@@ -36,9 +36,11 @@ function buildDecorations(view: EditorView): DecorationSet {
     }
   }
 
-  // Markdown needs blank lines between paragraphs, but the manuscript look
-  // wants no vertical gap. Collapse empty lines to a thin seam — except the
-  // one the cursor is on, which stays full height so the caret is visible.
+  // Markdown needs blank lines between paragraphs. Render them shorter than
+  // a text line (height set by the paragraph-spacing setting) — full-height
+  // gaps read as double-spacing, invisible ones made it impossible to tell
+  // whether a paragraph was actually broken. The line the cursor is on is
+  // exempt and stays full height so the caret is visible.
   const cursor = view.state.selection.main.head
   for (const { from, to } of view.visibleRanges) {
     let pos = from
@@ -103,11 +105,30 @@ const typography = EditorView.theme({
     fontSize: 'var(--font-size)',
     lineHeight: 'var(--line-height)'
   },
+  // The column layout must live here too: the base theme sets margin AND
+  // padding on .cm-content through a two-class selector, so the same rules
+  // in style.css silently lose — the ribbon sat hard left on wide screens
+  // and the 40vh bottom headroom never applied.
+  '.cm-content': {
+    maxWidth: 'var(--measure)',
+    margin: '0 auto',
+    padding: '2.5rem 1rem 40vh 1rem'
+  },
   '.cm-line': {
     padding: '0'
   },
   '.cm-cursor, .cm-dropCursor': {
-    borderLeft: '1.5px solid var(--fg)'
+    borderLeft: '1.5px solid var(--accent)'
+  },
+  // Same trap as .cm-content: the base theme paints .cm-panels light grey
+  // (#f5f5f5) at a specificity plain style.css rules can't beat — the find
+  // bar chrome has to be themed from here.
+  '.cm-panels': {
+    background: '#121211',
+    color: 'var(--fg)'
+  },
+  '.cm-panels.cm-panels-top': {
+    borderBottom: '1px solid #2e2e2b'
   },
   '.cm-selectionBackground': {
     background: '#3a4150'

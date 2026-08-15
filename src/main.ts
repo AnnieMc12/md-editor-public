@@ -60,7 +60,7 @@ function pickEntry(subPath: string, entries: DavEntry[], atRoot: boolean): Promi
     let result: DavEntry | 'up' | null = null
     const items: HTMLLIElement[] = []
     if (!atRoot) {
-      items.push(el('li', { className: 'dir', onclick: () => { result = 'up'; closeOverlay?.() } }, ['‹ up one level']))
+      items.push(el('li', { className: 'up', onclick: () => { result = 'up'; closeOverlay?.() } }, ['‹ up one level']))
     }
     for (const entry of entries) {
       items.push(el('li', {
@@ -70,7 +70,7 @@ function pickEntry(subPath: string, entries: DavEntry[], atRoot: boolean): Promi
     }
     const here = subPath ? `${settings.davFolder}/${subPath}` : settings.davFolder
     const content = el('div', {}, [
-      el('h2', {}, [`Open — ${here}`]),
+      el('h2', {}, [el('span', {}, ['Open']), el('span', { className: 'panel-path' }, [here])]),
       items.length
         ? el('ul', { className: 'file-list' }, items)
         : el('p', { className: 'overlay-note' }, ['Nothing in this folder yet.'])
@@ -79,12 +79,14 @@ function pickEntry(subPath: string, entries: DavEntry[], atRoot: boolean): Promi
   })
 }
 
-function promptName(title: string): Promise<string | null> {
+function promptName(title: string, path = ''): Promise<string | null> {
   return new Promise(resolve => {
     let result: string | null = null
     const input = el('input', { className: 'wide', placeholder: 'name.md' })
+    const head: (Node | string)[] = [el('span', {}, [title])]
+    if (path) head.push(el('span', { className: 'panel-path' }, [path]))
     const form = el('div', {}, [
-      el('h2', {}, [title]),
+      el('h2', {}, head),
       el('div', { className: 'field' }, [el('label', {}, ['File name']), input]),
       el('div', { className: 'panel-buttons' }, [
         el('button', { textContent: 'Cancel', onclick: () => closeOverlay?.() }),
@@ -119,7 +121,7 @@ function makeProvider(): StorageProvider {
     ? new FsProvider()
     : new WebdavProvider(() => settings, {
         pickEntry,
-        promptName: sub => promptName(`New file in ${sub ? `${settings.davFolder}/${sub}` : settings.davFolder}`)
+        promptName: sub => promptName('New file', sub ? `${settings.davFolder}/${sub}` : settings.davFolder)
       })
 }
 
@@ -137,6 +139,14 @@ function syncUndo(): void {
 }
 
 let dirty = false
+
+// The brass square before the filename — a glanceable "unsaved" mark that,
+// unlike #savestate's text, survives being read at phone size.
+function setDirty(value: boolean): void {
+  dirty = value
+  filenameEl.classList.toggle('dirty', value)
+}
+
 let saveTimer: number | undefined
 let draftTimer: number | undefined
 let saving = false
@@ -153,7 +163,7 @@ const view = createEditor(document.getElementById('editor')!, v => {
     wordcountEl.textContent = `${countWords(view.state.doc.toString())} words`
   }, 250)
   if (provider.hasFile()) {
-    dirty = true
+    setDirty(true)
     savestateEl.textContent = 'unsaved'
     // Draft safety net on its own short debounce — not per keystroke, since
     // localStorage writes are synchronous.
@@ -188,7 +198,7 @@ async function flush(): Promise<void> {
     // The file may have been switched, or more typing may have arrived, while
     // the save was in flight — only then is the state NOT clean.
     if (p === provider && view.state.doc.toString() === text) {
-      dirty = false
+      setDirty(false)
       const key = p.fileKey()
       if (key) clearDraft(key)
       const t = new Date()
@@ -249,7 +259,7 @@ function adoptFile(file: OpenedFile): void {
   filenameEl.classList.remove('linkish')
   filenameEl.onclick = null
   document.title = file.name
-  dirty = recovered
+  setDirty(recovered)
   savestateEl.textContent = recovered ? 'recovered draft — unsaved' : ''
   if (recovered) saveTimer = window.setTimeout(() => void flush(), 2500)
   view.focus()
@@ -292,7 +302,7 @@ async function newFile(): Promise<void> {
     adoptFile(file)
     provider = candidate
     if (carried) {
-      dirty = true
+      setDirty(true)
       // The carried text exists only in memory until the save lands, and the
       // file on disk/server is currently empty — net it immediately.
       saveDraft(file.key, carried)
@@ -345,8 +355,9 @@ function openSettings(): void {
   const [lhRow, lhIn] = numField('Line height', settings.lineHeight, 0.05)
   const [inRow, inIn] = numField('First-line indent (cm)', settings.indentCm, 0.01)
   const [mwRow, mwIn] = numField('Column width (cm)', settings.measureCm, 0.5)
+  const [pgRow, pgIn] = numField('Paragraph spacing (em)', settings.paraGapEm, 0.05)
 
-  const rows: HTMLElement[] = [el('h2', {}, ['Settings']), fsRow, lhRow, inRow, mwRow]
+  const rows: HTMLElement[] = [el('h2', {}, [el('span', {}, ['Settings'])]), fsRow, lhRow, inRow, mwRow, pgRow]
 
   const modeSel = el('select', {}, (
     [['auto', 'Automatic'], ['local', 'Local files'], ['nextcloud', 'Nextcloud']] as const
@@ -371,18 +382,21 @@ function openSettings(): void {
           const d = defaultSettings()
           fsIn.value = String(d.fontSizePt); lhIn.value = String(d.lineHeight)
           inIn.value = String(d.indentCm); mwIn.value = String(d.measureCm)
+          pgIn.value = String(d.paraGapEm)
         }
       }),
       el('button', {
         textContent: 'Save',
         onclick: () => {
           const indentVal = Number(inIn.value)
+          const gapVal = Number(pgIn.value)
           settings = {
             ...settings,
             fontSizePt: Number(fsIn.value) || settings.fontSizePt,
             lineHeight: Number(lhIn.value) || settings.lineHeight,
-            // 0 is a legitimate indent, NaN is not — don't persist junk input.
+            // 0 is a legitimate indent (and gap), NaN is not — don't persist junk.
             indentCm: Number.isFinite(indentVal) ? indentVal : settings.indentCm,
+            paraGapEm: Number.isFinite(gapVal) ? Math.max(0, gapVal) : settings.paraGapEm,
             measureCm: Number(mwIn.value) || settings.measureCm,
             storageMode: modeSel.value as StorageMode,
             davServer: davIns[0].value.trim(),

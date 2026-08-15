@@ -16,8 +16,8 @@ export default defineConfig({
         short_name: 'Editor',
         description: 'Single-file markdown editor with visible syntax',
         display: 'standalone',
-        background_color: '#1a1a1a',
-        theme_color: '#1a1a1a',
+        background_color: '#171716',
+        theme_color: '#171716',
         icons: [
           { src: 'icon-192.png', sizes: '192x192', type: 'image/png' },
           { src: 'icon-512.png', sizes: '512x512', type: 'image/png' },

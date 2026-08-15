@@ -116,12 +116,16 @@ phone is a paragraph per screen, so the phone defaults to 12 pt.
 | Setting | Default |
 |---|---|
 | Font size | 14 pt desktop / 12 pt mobile |
-| Line height | 1.0 |
+| Line height | 1.15 |
 | First-line indent | 1.27 cm |
 | Column width | 16 cm |
+| Paragraph spacing | 0.5 em |
 
-Typography is deliberately manuscript-like: Times, zero paragraph spacing,
-first-line indents. Dark theme only.
+Typography is deliberately manuscript-like: Times, first-line indents, the
+column centred on wide screens. Blank separator lines render at the
+paragraph-spacing height — half a line by default — because fully collapsing
+them made it impossible to tell whether a paragraph was actually broken.
+Dark theme only, square corners, one brass accent.
 
 ## Keyboard
 
