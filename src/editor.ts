@@ -143,6 +143,9 @@ function baseExtensions(onChange: (view: EditorView) => void): Extension[] {
     history(),
     drawSelection(),
     EditorView.lineWrapping,
+    // CodeMirror sets spellcheck="false" on its contenteditable by default;
+    // this is prose, so hand spelling/autocorrect back to the browser.
+    EditorView.contentAttributes.of({ spellcheck: 'true', autocorrect: 'on', autocapitalize: 'sentences' }),
     typography,
     markdown({ base: markdownLanguage }),
     markdownStyling,
