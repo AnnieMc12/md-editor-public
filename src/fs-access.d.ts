@@ -9,6 +9,8 @@ interface FilePickerOptions {
   types?: FilePickerAcceptType[]
   suggestedName?: string
   excludeAcceptAllOption?: boolean
+  // A handle opens the dialog in the folder containing that file.
+  startIn?: FileSystemHandle
 }
 
 interface Window {
@@ -19,4 +21,5 @@ interface Window {
 interface FileSystemHandle {
   queryPermission(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<PermissionState>
   requestPermission(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<PermissionState>
+  remove(options?: { recursive?: boolean }): Promise<void> // Chromium-only
 }

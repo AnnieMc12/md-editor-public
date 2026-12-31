@@ -10,6 +10,9 @@ export interface WebdavUi {
   // Returns a picked entry, 'up' to go up one level, or null to cancel.
   pickEntry(subPath: string, entries: DavEntry[], atRoot: boolean): Promise<DavEntry | 'up' | null>
   promptName(subPath: string): Promise<string | null>
+  // Asks for a new name, prefilled with `value`; `error` says why the
+  // previous attempt was refused ('' on the first ask).
+  promptRename(filePath: string, value: string, error: string): Promise<string | null>
 }
 
 interface DavConfig {
@@ -21,6 +24,14 @@ interface DavConfig {
 
 const SUB_KEY = 'md-editor-dav-subpath'
 const LAST_KEY = 'md-editor-dav-lastfile'
+
+// File GETs must bypass the browser's HTTP cache. Nextcloud sends no
+// Cache-Control on DAV GETs, so Chrome treats the copy as fresh for 10% of
+// the file's age — and the If-Match on save() makes Chrome skip the cache for
+// the PUT entirely (net/http/http_cache_util.cc: "if-match" is a pass-through
+// header), so our own saves never invalidate that copy. Reopening within the
+// window then showed pre-edit text with a stale ETag: 412 → "overwrite?".
+const FILE_GET: RequestInit = { cache: 'no-store' }
 
 // Apache's mod_deflate appends "-gzip" inside ETags on compressed responses;
 // left in place, If-Match would fail on every save behind such a proxy.
@@ -156,7 +167,7 @@ export class WebdavProvider implements StorageProvider {
       }
       localStorage.setItem(SUB_KEY, sub)
       const filePath = sub ? `${sub}/${choice.name}` : choice.name
-      const res = await fetch(this.fileUrl(cfg, filePath), { headers: this.headers(cfg) })
+      const res = await fetch(this.fileUrl(cfg, filePath), { ...FILE_GET, headers: this.headers(cfg) })
       if (!res.ok) throw new Error(`Could not open ${choice.name} (HTTP ${res.status})`)
       this.currentPath = filePath
       this.cfg = cfg
@@ -219,6 +230,62 @@ export class WebdavProvider implements StorageProvider {
     this.etag = cleanEtag(res.headers.get('OC-ETag') ?? res.headers.get('ETag'))
   }
 
+  async rename(): Promise<string | null> {
+    if (!this.currentPath || !this.cfg) throw new Error('no file open')
+    const cfg = this.cfg
+    const from = this.currentPath
+    const dir = from.slice(0, from.lastIndexOf('/') + 1) // '' or 'sub/'
+    const oldName = from.slice(dir.length)
+    const shown = cfg.folder ? `${cfg.folder}/${from}` : from
+    let value = oldName
+    let error = ''
+    for (;;) {
+      const typed = await this.ui.promptRename(shown, value, error)
+      if (typed === null) return null
+      value = typed
+      let name = typed.trim()
+      // Slashes would move the file into another folder; the rest are
+      // illegal on Windows, where the Nextcloud data directory lives.
+      if (/[\\/:*?"<>|]/.test(name)) {
+        error = 'A name can’t contain \\ / : * ? " < > |'
+        continue
+      }
+      if (name.startsWith('.')) {
+        error = 'A name starting with a dot would be hidden from Open.'
+        continue
+      }
+      if (!isTextFile(name)) name += '.md'
+      if (name === oldName) return null
+      const to = dir + name
+      const res = await fetch(this.fileUrl(cfg, from), {
+        method: 'MOVE',
+        headers: this.headers(cfg, {
+          Destination: new URL(this.fileUrl(cfg, to), location.href).href,
+          // The default (T) would silently replace a file already using the name.
+          Overwrite: 'F'
+        })
+      })
+      if (res.status === 412) {
+        error = `${name} already exists.`
+        continue
+      }
+      if (res.status === 403) {
+        error = `Nextcloud refused the name ${name}.`
+        continue
+      }
+      if (res.status === 404) {
+        throw new Error(`${oldName} is no longer on the server — it was moved or deleted elsewhere.`)
+      }
+      if (!res.ok) throw new Error(`Could not rename ${oldName} (HTTP ${res.status})`)
+      this.currentPath = to
+      localStorage.setItem(LAST_KEY, to)
+      // this.etag stays: Nextcloud moves the file's cache entry as-is, so the
+      // ETag survives a rename (only the parent folders' change). Keeping it
+      // means an edit from another device is still caught on the next save.
+      return name
+    }
+  }
+
   hasFile(): boolean { return this.currentPath !== null }
   fileKey(): string | null { return this.currentPath ? this.fileKeyFor(this.currentPath) : null }
 
@@ -233,7 +300,7 @@ export class WebdavProvider implements StorageProvider {
     if (!cfg.user || !cfg.password) return null
     const filePath = localStorage.getItem(LAST_KEY)
     if (!filePath) return null
-    const res = await fetch(this.fileUrl(cfg, filePath), { headers: this.headers(cfg) })
+    const res = await fetch(this.fileUrl(cfg, filePath), { ...FILE_GET, headers: this.headers(cfg) })
     if (!res.ok) {
       if (res.status === 404) localStorage.removeItem(LAST_KEY) // moved or deleted
       return null

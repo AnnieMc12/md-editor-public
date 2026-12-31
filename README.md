@@ -40,6 +40,25 @@ the phone has no Ctrl+Z. It undoes step by step, marks the file dirty and lets
 autosave write the restored text back. The undo history is per file: opening
 another file starts a fresh one, so undo can never pull text across files.
 
+## Renaming
+
+Tap the file name in the status bar (or press `F2`) to rename the open file.
+Rename here rather than in Nextcloud or Explorer: the editor keeps saving to
+the name it opened, so a rename behind its back just gets the old name
+recreated by the next autosave. Autosave is held while a rename is under way,
+and an unsaved local draft moves with the file.
+
+- **Nextcloud:** a panel asks for the new name (`.md` is added if there is no
+  extension). The file is renamed on the server with a WebDAV `MOVE` sent with
+  `Overwrite: F`, so a name that is already taken is refused rather than
+  replaced. The file keeps its ETag across the move, so an edit from another
+  device is still caught on the next save.
+- **Local files:** the Save dialog opens in the file's folder; the text is
+  written to the new name, checked, and the old file deleted. Not the
+  browser's `move()`: that silently replaces an existing file of the new
+  name, and a file opened from the picker gives no way to check first. The
+  Save dialog asks before replacing.
+
 ## Pointing the phone at Nextcloud
 
 1. In Nextcloud: **Personal settings → Security → Devices & sessions → Create
@@ -133,6 +152,7 @@ Dark theme only, square corners, one brass accent.
 |---|---|
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo (or the status-bar **Undo** button) |
 | `Ctrl+O` | Open file |
+| `F2` | Rename the open file (or tap its name in the status bar) |
 | `Ctrl+S` | Save now (autosave usually beats you to it) |
 | `Ctrl+F` | Find / replace |
 | `Ctrl+,` | Settings |

@@ -33,6 +33,24 @@ export function clearDraft(key: string): void {
   localStorage.removeItem(prefix + key)
 }
 
+// A renamed file keeps its draft. Anything already under the new key belonged
+// to an earlier file of that name, which the rename has replaced or which was
+// already gone — left there, it would raise a bogus recovery prompt.
+export function moveDraft(from: string, to: string): void {
+  const raw = localStorage.getItem(prefix + from)
+  if (raw === null) {
+    localStorage.removeItem(prefix + to)
+    return
+  }
+  try {
+    localStorage.setItem(prefix + to, raw)
+    localStorage.removeItem(prefix + from)
+  } catch {
+    // Quota exceeded — the draft stays under the old key; the save path is
+    // the real copy anyway.
+  }
+}
+
 // Drafts are normally cleared on successful save; abandoned ones would sit in
 // localStorage (capped ~5MB) forever. Called once at startup.
 export function sweepDrafts(maxAgeDays: number): void {

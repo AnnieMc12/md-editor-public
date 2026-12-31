@@ -15,4 +15,7 @@ export interface StorageProvider {
   // cheap peek for UI; reopenLast may prompt for permission (user gesture).
   lastFileLabel?(): Promise<string | null>
   reopenLast?(): Promise<OpenedFile | null>
+  // Renames the open file and keeps it open under the new name. Resolves to
+  // that name, or null if the user backed out (or kept the old name).
+  rename?(): Promise<string | null>
 }

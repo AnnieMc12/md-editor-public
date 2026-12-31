@@ -6,7 +6,7 @@ import { loadSettings, saveSettings, applySettings, defaultSettings, type Settin
 import type { StorageProvider, OpenedFile } from './storage/provider'
 import { FsProvider, fsSupported } from './storage/fsaccess'
 import { WebdavProvider, type DavEntry } from './storage/webdav'
-import { saveDraft, loadDraft, clearDraft, sweepDrafts } from './storage/drafts'
+import { saveDraft, loadDraft, clearDraft, moveDraft, sweepDrafts } from './storage/drafts'
 
 registerSW({ immediate: true })
 
@@ -79,19 +79,26 @@ function pickEntry(subPath: string, entries: DavEntry[], atRoot: boolean): Promi
   })
 }
 
-function promptName(title: string, path = ''): Promise<string | null> {
+interface NameOptions {
+  value?: string
+  error?: string
+  action?: string
+}
+
+function promptName(title: string, path = '', { value = '', error = '', action = 'Create' }: NameOptions = {}): Promise<string | null> {
   return new Promise(resolve => {
     let result: string | null = null
-    const input = el('input', { className: 'wide', placeholder: 'name.md' })
+    const input = el('input', { className: 'wide', placeholder: 'name.md', value })
     const head: (Node | string)[] = [el('span', {}, [title])]
     if (path) head.push(el('span', { className: 'panel-path' }, [path]))
     const form = el('div', {}, [
       el('h2', {}, head),
       el('div', { className: 'field' }, [el('label', {}, ['File name']), input]),
+      ...(error ? [el('p', { className: 'overlay-error' }, [error])] : []),
       el('div', { className: 'panel-buttons' }, [
         el('button', { textContent: 'Cancel', onclick: () => closeOverlay?.() }),
         el('button', {
-          textContent: 'Create',
+          textContent: action,
           onclick: () => {
             if (input.value.trim()) { result = input.value.trim(); closeOverlay?.() }
           }
@@ -99,10 +106,20 @@ function promptName(title: string, path = ''): Promise<string | null> {
       ])
     ])
     input.addEventListener('keydown', e => {
-      if (e.key === 'Enter' && input.value.trim()) { result = input.value.trim(); closeOverlay?.() }
+      if (e.key === 'Enter' && input.value.trim()) {
+        // Closing refocuses the editor mid-keystroke; without this the Enter
+        // lands there and adds a blank line to the document.
+        e.preventDefault()
+        result = input.value.trim()
+        closeOverlay?.()
+      }
     })
     showOverlay(form, () => resolve(result))
     input.focus()
+    // Select the name but not the extension, as Explorer does: typing then
+    // replaces the name and keeps the ".md".
+    const dot = value.lastIndexOf('.')
+    input.setSelectionRange(0, dot > 0 ? dot : value.length)
   })
 }
 
@@ -121,7 +138,8 @@ function makeProvider(): StorageProvider {
     ? new FsProvider()
     : new WebdavProvider(() => settings, {
         pickEntry,
-        promptName: sub => promptName('New file', sub ? `${settings.davFolder}/${sub}` : settings.davFolder)
+        promptName: sub => promptName('New file', sub ? `${settings.davFolder}/${sub}` : settings.davFolder),
+        promptRename: (path, value, error) => promptName('Rename', path, { value, error, action: 'Rename' })
       })
 }
 
@@ -151,6 +169,10 @@ let saveTimer: number | undefined
 let draftTimer: number | undefined
 let saving = false
 let savePending = false
+let inflightSave: Promise<void> = Promise.resolve()
+// Autosave is held while a rename is under way: a save landing on the old
+// path after the move would recreate the file under its old name.
+let renaming = false
 
 let wordTimer: number | undefined
 
@@ -184,7 +206,7 @@ const view = createEditor(document.getElementById('editor')!, v => {
 async function flush(): Promise<void> {
   clearTimeout(saveTimer)
   if (!provider.hasFile()) return
-  if (saving) {
+  if (saving || renaming) {
     savePending = true
     return
   }
@@ -194,7 +216,8 @@ async function flush(): Promise<void> {
   saving = true
   savestateEl.textContent = 'saving…'
   try {
-    await p.save(text)
+    inflightSave = p.save(text)
+    await inflightSave
     // The file may have been switched, or more typing may have arrived, while
     // the save was in flight — only then is the state NOT clean.
     if (p === provider && view.state.doc.toString() === text) {
@@ -257,7 +280,9 @@ function adoptFile(file: OpenedFile): void {
   wordcountEl.textContent = `${countWords(text)} words`
   filenameEl.textContent = file.name
   filenameEl.classList.remove('linkish')
-  filenameEl.onclick = null
+  filenameEl.classList.add('renamable')
+  filenameEl.title = 'Rename (F2)'
+  filenameEl.onclick = () => void renameFile()
   document.title = file.name
   setDirty(recovered)
   savestateEl.textContent = recovered ? 'recovered draft — unsaved' : ''
@@ -314,6 +339,34 @@ async function newFile(): Promise<void> {
   }
 }
 
+// Renaming has to happen here rather than in Nextcloud or Explorer: the editor
+// keeps saving to the path it opened, so a rename behind its back just gets
+// the old name recreated by the next autosave.
+async function renameFile(): Promise<void> {
+  const p = provider
+  if (!p.hasFile() || !p.rename || renaming) return
+  renaming = true
+  const oldKey = p.fileKey()
+  try {
+    // A save already in flight still targets the old path; let it land first.
+    await inflightSave.catch(() => {})
+    const name = await p.rename()
+    if (name && p === provider) {
+      filenameEl.textContent = name
+      document.title = name
+      const newKey = p.fileKey()
+      if (oldKey && newKey && newKey !== oldKey) moveDraft(oldKey, newKey)
+    }
+  } catch (err) {
+    alert(err instanceof Error ? err.message : String(err))
+  } finally {
+    renaming = false
+    // Anything typed or held meanwhile now goes to the new name.
+    savePending = false
+    void flush()
+  }
+}
+
 document.getElementById('btn-open')!.addEventListener('click', () => void openFile())
 document.getElementById('btn-new')!.addEventListener('click', () => void newFile())
 
@@ -329,6 +382,7 @@ undoBtn.addEventListener('click', () => {
 
 window.addEventListener('keydown', e => {
   if (e.defaultPrevented) return // already handled (e.g. CodeMirror's own Ctrl+F)
+  if (e.key === 'F2') { e.preventDefault(); void renameFile(); return }
   const mod = e.ctrlKey || e.metaKey
   if (!mod) return
   const key = e.key.toLowerCase() // Caps Lock reports 'O', not 'o'

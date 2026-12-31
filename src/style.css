@@ -122,7 +122,10 @@ body {
 
 #wordcount { text-transform: uppercase; }
 
-#filename { color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Vertical padding: the name is a tap target (rename), and 11px text alone is
+   too thin to hit on the phone. Stays shorter than the buttons, so the bar's
+   height doesn't change. */
+#filename { color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0.45em 0; }
 #filename.dirty::before {
   content: "";
   display: inline-block;
@@ -134,6 +137,8 @@ body {
 }
 #filename.linkish { cursor: pointer; text-decoration: underline dotted; }
 #filename.linkish:hover { color: var(--fg); }
+#filename.renamable { cursor: pointer; }
+#filename.renamable:hover { color: var(--fg); }
 
 #savestate { flex: 1; text-align: right; text-transform: uppercase; }
 
