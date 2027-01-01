@@ -258,12 +258,13 @@ function onSaveError(err: unknown): void {
     return
   }
   if (err instanceof RefusedError) {
-    savestateEl.textContent = `${err.message} — draft kept locally`
+    savestateEl.textContent = 'not saved'
+    alert(`${err.message}. What you’ve written is kept on this device.`)
     return
   }
   const wait = RETRY_MS[Math.min(failures, RETRY_MS.length - 1)]
   failures++
-  savestateEl.textContent = 'save failed — draft kept, trying again'
+  savestateEl.textContent = 'not saved — retrying'
   clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => void flush(), wait)
 }
@@ -276,7 +277,7 @@ function setConflict(value: boolean): void {
   conflict = value
   savestateEl.classList.toggle('conflict', value)
   savestateEl.onclick = value ? showConflict : null
-  if (value) savestateEl.textContent = 'changed elsewhere — not saving. Choose…'
+  if (value) savestateEl.textContent = 'changed elsewhere…'
 }
 
 function showConflict(): void {

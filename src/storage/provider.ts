@@ -41,5 +41,5 @@ export interface StorageProvider {
 }
 
 export function conversionNotice(from: string | null): string | undefined {
-  return from ? `opened as ${from} — saves as UTF-8` : undefined
+  return from ? `was ${from}, saves as UTF-8` : undefined
 }
