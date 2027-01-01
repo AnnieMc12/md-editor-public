@@ -3,7 +3,7 @@ import { registerSW } from 'virtual:pwa-register'
 import { openSearchPanel } from '@codemirror/search'
 import { createEditor, setDoc, countWords, undoEdit, undoAvailable } from './editor'
 import { loadSettings, saveSettings, applySettings, defaultSettings, type Settings, type StorageMode } from './settings'
-import type { StorageProvider, OpenedFile } from './storage/provider'
+import { ConflictError, RefusedError, type StorageProvider, type OpenedFile } from './storage/provider'
 import { FsProvider, fsSupported } from './storage/fsaccess'
 import { WebdavProvider, type DavEntry } from './storage/webdav'
 import { saveDraft, loadDraft, clearDraft, moveDraft, sweepDrafts } from './storage/drafts'
@@ -173,6 +173,12 @@ let inflightSave: Promise<void> = Promise.resolve()
 // Autosave is held while a rename is under way: a save landing on the old
 // path after the move would recreate the file under its old name.
 let renaming = false
+// The file was changed elsewhere and nobody has said what to do about it yet.
+// Autosave stays off until they do; the draft keeps what's typed meanwhile.
+let conflict = false
+// A failed save tries again by itself, waiting longer each time.
+const RETRY_MS = [5_000, 15_000, 30_000, 60_000, 120_000]
+let failures = 0
 
 let wordTimer: number | undefined
 
@@ -186,7 +192,7 @@ const view = createEditor(document.getElementById('editor')!, v => {
   }, 250)
   if (provider.hasFile()) {
     setDirty(true)
-    savestateEl.textContent = 'unsaved'
+    if (!conflict) savestateEl.textContent = 'unsaved'
     // Draft safety net on its own short debounce — not per keystroke, since
     // localStorage writes are synchronous.
     clearTimeout(draftTimer)
@@ -210,7 +216,7 @@ async function flush(): Promise<void> {
     savePending = true
     return
   }
-  if (!dirty) return
+  if (!dirty || conflict) return
   const p = provider
   const text = view.state.doc.toString()
   saving = true
@@ -218,6 +224,7 @@ async function flush(): Promise<void> {
   try {
     inflightSave = p.save(text)
     await inflightSave
+    failures = 0
     // The file may have been switched, or more typing may have arrived, while
     // the save was in flight — only then is the state NOT clean.
     if (p === provider && view.state.doc.toString() === text) {
@@ -231,7 +238,7 @@ async function flush(): Promise<void> {
       saveTimer = window.setTimeout(() => void flush(), 2500)
     }
   } catch (err) {
-    if (p === provider) savestateEl.textContent = 'save failed — draft kept locally'
+    if (p === provider) onSaveError(err)
     console.error(err)
   } finally {
     saving = false
@@ -242,8 +249,99 @@ async function flush(): Promise<void> {
   }
 }
 
+function onSaveError(err: unknown): void {
+  const key = provider.fileKey()
+  if (key) saveDraft(key, view.state.doc.toString())
+  if (err instanceof ConflictError) {
+    setConflict(true)
+    if (!document.hidden) showConflict()
+    return
+  }
+  if (err instanceof RefusedError) {
+    savestateEl.textContent = `${err.message} — draft kept locally`
+    return
+  }
+  const wait = RETRY_MS[Math.min(failures, RETRY_MS.length - 1)]
+  failures++
+  savestateEl.textContent = 'save failed — draft kept, trying again'
+  clearTimeout(saveTimer)
+  saveTimer = window.setTimeout(() => void flush(), wait)
+}
+
+window.addEventListener('online', () => void flush())
+
+// ---------- when the file changed elsewhere ----------
+
+function setConflict(value: boolean): void {
+  conflict = value
+  savestateEl.classList.toggle('conflict', value)
+  savestateEl.onclick = value ? showConflict : null
+  if (value) savestateEl.textContent = 'changed elsewhere — not saving. Choose…'
+}
+
+function showConflict(): void {
+  const p = provider
+  const act = (run: () => Promise<void>) => async () => {
+    closeOverlay?.()
+    try {
+      await inflightSave.catch(() => {})
+      if (p === provider) await run()
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err))
+    }
+  }
+  const openTheirs = async () => {
+    const key = p.fileKey()
+    const file = await p.reload()
+    // Only now that the other version is here is it safe to let go of this one.
+    if (key) clearDraft(key)
+    adoptFile(file)
+  }
+  showOverlay(el('div', {}, [
+    el('h2', {}, [
+      el('span', {}, ['Changed elsewhere']),
+      el('span', { className: 'panel-path' }, [filenameEl.textContent ?? ''])
+    ]),
+    el('p', { className: 'overlay-note' }, [
+      'This file was changed somewhere else after you opened it here. Nothing has been ' +
+      'overwritten. Which version do you want?'
+    ]),
+    el('div', { className: 'panel-buttons stacked' }, [
+      el('button', {
+        textContent: 'Keep both: save mine as a copy',
+        onclick: act(async () => {
+          const name = await p.saveCopy(view.state.doc.toString())
+          if (!name) return
+          await openTheirs()
+          savestateEl.textContent = `yours is in ${name}`
+        })
+      }),
+      el('button', { textContent: 'Use the other version, drop mine', onclick: act(openTheirs) }),
+      el('button', {
+        textContent: 'Use mine, overwrite the other',
+        onclick: act(async () => {
+          const text = view.state.doc.toString()
+          await p.save(text, true)
+          setConflict(false)
+          // Typing may have gone on while it was saving.
+          setDirty(view.state.doc.toString() !== text)
+          const key = p.fileKey()
+          if (key && !dirty) clearDraft(key)
+          savestateEl.textContent = dirty ? 'unsaved' : 'saved yours'
+          void flush()
+        })
+      }),
+      el('button', { textContent: 'Decide later', onclick: () => closeOverlay?.() })
+    ])
+  ]))
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'hidden') return
+  if (document.visibilityState !== 'hidden') {
+    // Back again: a save that failed in the background gets another go.
+    if (!conflict) void flush()
+    return
+  }
   // Last reliable moment before the OS may kill the page (common for
   // backgrounded mobile PWAs): write the draft synchronously — the 500ms
   // debounce may not have fired — then start the real save.
@@ -258,6 +356,8 @@ window.addEventListener('blur', () => void flush())
 // ---------- open / new ----------
 
 function adoptFile(file: OpenedFile): void {
+  setConflict(false)
+  failures = 0
   let text = file.text
   const draft = loadDraft(file.key)
   let recovered = false
@@ -285,7 +385,7 @@ function adoptFile(file: OpenedFile): void {
   filenameEl.onclick = () => void renameFile()
   document.title = file.name
   setDirty(recovered)
-  savestateEl.textContent = recovered ? 'recovered draft — unsaved' : ''
+  savestateEl.textContent = recovered ? 'recovered draft — unsaved' : file.notice ?? ''
   if (recovered) saveTimer = window.setTimeout(() => void flush(), 2500)
   view.focus()
 }
@@ -485,12 +585,22 @@ void (async () => {
   if (!label || provider.hasFile()) return
   filenameEl.textContent = `reopen ${label}`
   filenameEl.classList.add('linkish')
+  let reopening = false
   filenameEl.onclick = async () => {
+    if (reopening) return
     // Same guard as openFile: scratch typing is persisted nowhere.
     if (view.state.doc.length > 0 &&
         !confirm('Discard the unsaved text in the editor?')) return
+    reopening = true
+    const before = view.state.doc
     try {
       const file = await provider.reopenLast!()
+      // Something may have been typed while it was loading.
+      if (file && view.state.doc !== before && view.state.doc.length > 0 &&
+          !confirm('Discard the unsaved text in the editor?')) {
+        provider = makeProvider() // or that text would be saved into the file
+        return
+      }
       if (file) {
         adoptFile(file)
       } else {
@@ -502,6 +612,8 @@ void (async () => {
       }
     } catch (err) {
       alert(err instanceof Error ? err.message : String(err))
+    } finally {
+      reopening = false
     }
   }
 })()

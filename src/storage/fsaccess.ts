@@ -1,4 +1,5 @@
-import type { OpenedFile, StorageProvider } from './provider'
+import { ConflictError, conversionNotice, type OpenedFile, type StorageProvider } from './provider'
+import { copyName, decodeText, encodeText, PLAIN, type TextFormat } from './text'
 import { rememberHandle, latestHandle, removeHandle } from './handle-store'
 
 const MD_TYPES: FilePickerAcceptType[] = [
@@ -9,21 +10,45 @@ export function fsSupported(): boolean {
   return 'showOpenFilePicker' in window
 }
 
+function sameBytes(a: ArrayBuffer, b: ArrayBuffer): boolean {
+  const x = new Uint8Array(a), y = new Uint8Array(b)
+  return x.length === y.length && x.every((byte, i) => byte === y[i])
+}
+
 export class FsProvider implements StorageProvider {
   private handle: FileSystemFileHandle | null = null
   private id: string | null = null
+  // What the file was when last read or written here, to notice when
+  // something else (a sync client, another program) changes it.
+  private lastModified = 0
+  private lastText = ''
+  private format: TextFormat = PLAIN
 
+  // Nothing is adopted until the text is in hand: a file that is "open" while
+  // the editor is still empty would have the emptiness autosaved over it.
   private async adopt(handle: FileSystemFileHandle): Promise<OpenedFile> {
     const file = await handle.getFile()
+    const { text, format, convertedFrom } = decodeText(await file.arrayBuffer())
     const id = await rememberHandle(handle)
     this.handle = handle
     this.id = id
+    this.lastModified = file.lastModified
+    this.lastText = text
+    this.format = format
     return {
       name: handle.name,
-      text: await file.text(),
+      text,
       lastModified: file.lastModified,
-      key: `fs:${id}`
+      key: `fs:${id}`,
+      notice: conversionNotice(convertedFrom)
     }
+  }
+
+  private async changedElsewhere(handle: FileSystemFileHandle): Promise<boolean> {
+    const file = await handle.getFile()
+    if (file.lastModified === this.lastModified) return false
+    // Sync clients and backups touch dates without touching the text.
+    return decodeText(await file.arrayBuffer()).text !== this.lastText
   }
 
   async open(): Promise<OpenedFile | null> {
@@ -45,20 +70,51 @@ export class FsProvider implements StorageProvider {
     }
     this.handle = handle
     this.id = await rememberHandle(handle)
-    await this.save('')
+    this.format = PLAIN
+    await this.save('', true)
     return { name: handle.name, text: '', lastModified: Date.now(), key: `fs:${this.id}` }
   }
 
-  async save(text: string): Promise<void> {
-    if (!this.handle) throw new Error('no file open')
-    if ((await this.handle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
-      if ((await this.handle.requestPermission({ mode: 'readwrite' })) !== 'granted') {
+  async save(text: string, overwrite = false): Promise<void> {
+    const handle = this.handle
+    if (!handle) throw new Error('no file open')
+    if ((await handle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
+      if ((await handle.requestPermission({ mode: 'readwrite' })) !== 'granted') {
         throw new Error('write permission denied')
       }
     }
-    const writable = await this.handle.createWritable()
-    await writable.write(text)
+    if (!overwrite && await this.changedElsewhere(handle)) {
+      throw new ConflictError(`${handle.name} was changed by something else since it was opened here.`)
+    }
+    const writable = await handle.createWritable()
+    await writable.write(encodeText(text, this.format))
     await writable.close()
+    this.lastModified = (await handle.getFile()).lastModified
+    this.lastText = text
+  }
+
+  async reload(): Promise<OpenedFile> {
+    if (!this.handle) throw new Error('no file open')
+    return this.adopt(this.handle)
+  }
+
+  async saveCopy(text: string): Promise<string | null> {
+    if (!this.handle) throw new Error('no file open')
+    let dest: FileSystemFileHandle
+    try {
+      dest = await window.showSaveFilePicker({
+        types: MD_TYPES, suggestedName: copyName(this.handle.name, 1), startIn: this.handle
+      })
+    } catch {
+      return null // dialog dismissed
+    }
+    if (await dest.isSameEntry(this.handle)) {
+      throw new Error('That’s the file that changed. Pick another name for your copy.')
+    }
+    const writable = await dest.createWritable()
+    await writable.write(encodeText(text, this.format))
+    await writable.close()
+    return dest.name
   }
 
   // Not handle.move(): Chromium's move() silently replaces an existing file of
@@ -71,7 +127,8 @@ export class FsProvider implements StorageProvider {
     if (!('remove' in old)) throw new Error('This browser can’t delete files, so it can’t rename them either.')
     // Read before the dialog: Chromium creates or empties the chosen file as
     // soon as it closes, and the choice may be this very file.
-    const text = await (await old.getFile()).text()
+    // Bytes, not text, so a file in an old encoding comes through untouched.
+    const original = await (await old.getFile()).arrayBuffer()
     let dest: FileSystemFileHandle
     try {
       dest = await window.showSaveFilePicker({ types: MD_TYPES, suggestedName: old.name, startIn: old })
@@ -79,11 +136,15 @@ export class FsProvider implements StorageProvider {
       return null // dialog dismissed
     }
     const writable = await dest.createWritable()
-    await writable.write(text)
+    await writable.write(original)
     await writable.close()
-    if (await dest.isSameEntry(old)) return null
+    if (await dest.isSameEntry(old)) {
+      this.lastModified = (await dest.getFile()).lastModified
+      return null
+    }
     // remove() is permanent (no Recycle Bin), so check the copy first.
-    if ((await (await dest.getFile()).text()) !== text) {
+    const copy = await dest.getFile()
+    if (!sameBytes(await copy.arrayBuffer(), original)) {
       throw new Error(`The copy at ${dest.name} doesn’t match — ${old.name} was left alone.`)
     }
     try {
@@ -97,6 +158,9 @@ export class FsProvider implements StorageProvider {
     const oldId = this.id
     this.handle = dest
     this.id = await rememberHandle(dest)
+    // lastText stays as it was: if the old file had been changed elsewhere,
+    // so has the new one, and the next save should still notice.
+    this.lastModified = decodeText(original).text === this.lastText ? copy.lastModified : 0
     // Otherwise "reopen" would keep offering the deleted file.
     void removeHandle(oldId)
     return dest.name

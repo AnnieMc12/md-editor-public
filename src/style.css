@@ -141,6 +141,7 @@ body {
 #filename.renamable:hover { color: var(--fg); }
 
 #savestate { flex: 1; text-align: right; text-transform: uppercase; }
+#savestate.conflict { color: #d9a0a0; cursor: pointer; text-decoration: underline dotted; }
 
 #actions { display: flex; gap: 0.4em; }
 
@@ -269,6 +270,8 @@ button:disabled:hover { color: var(--soft); border-color: #333330; }
   margin: 1.1em 1.2em 1.2em;
 }
 .panel-buttons button { border-color: var(--border); }
+.panel-buttons.stacked { flex-direction: column; }
+.panel-buttons.stacked button { padding: 0.9em 1em; }
 
 .file-list { list-style: none; margin: 0; padding: 0; }
 .file-list li {

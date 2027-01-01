@@ -1,4 +1,7 @@
-import type { OpenedFile, StorageProvider } from './provider'
+import {
+  ConflictError, RefusedError, conversionNotice, type OpenedFile, type StorageProvider
+} from './provider'
+import { copyName, decodeText, encodeText, PLAIN, type TextFormat } from './text'
 import type { Settings } from '../settings'
 
 export interface DavEntry {
@@ -45,6 +48,19 @@ function basicAuth(user: string, password: string): string {
   return 'Basic ' + btoa(String.fromCharCode(...bytes))
 }
 
+// Same origin as Nextcloud's own website, so the browser adds the website's
+// session cookie. Nextcloud can refuse a request that has a session but no
+// CSRF token, however good its app password is, and that looks exactly like a
+// wrong password. So a 401 gets a second try without the cookie.
+async function dav(url: string, init: RequestInit): Promise<Response> {
+  const res = await fetch(url, init)
+  return res.status === 401 ? fetch(url, { ...init, credentials: 'omit' }) : res
+}
+
+// Trying again by itself won't help with these, and repeating a bad password
+// gets the address throttled.
+const REFUSED = new Set([400, 401, 403, 404, 405, 409, 413, 507])
+
 const PROPFIND_BODY =
   '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
 
@@ -77,6 +93,7 @@ export class WebdavProvider implements StorageProvider {
   // use this, not live settings: editing the folder/server in Settings
   // mid-session must not redirect autosaves of the already-open file.
   private cfg: DavConfig | null = null
+  private format: TextFormat = PLAIN
 
   constructor(private getSettings: () => Settings, private ui: WebdavUi) {}
 
@@ -103,7 +120,7 @@ export class WebdavProvider implements StorageProvider {
 
   private async listDir(cfg: DavConfig, subPath: string): Promise<DavEntry[]> {
     const url = this.dirUrl(cfg, subPath)
-    const res = await fetch(url, {
+    const res = await dav(url, {
       method: 'PROPFIND',
       headers: this.headers(cfg, { Depth: '1', 'Content-Type': 'application/xml' }),
       body: PROPFIND_BODY
@@ -167,20 +184,59 @@ export class WebdavProvider implements StorageProvider {
       }
       localStorage.setItem(SUB_KEY, sub)
       const filePath = sub ? `${sub}/${choice.name}` : choice.name
-      const res = await fetch(this.fileUrl(cfg, filePath), { ...FILE_GET, headers: this.headers(cfg) })
+      const res = await this.get(cfg, filePath)
       if (!res.ok) throw new Error(`Could not open ${choice.name} (HTTP ${res.status})`)
-      this.currentPath = filePath
-      this.cfg = cfg
-      localStorage.setItem(LAST_KEY, filePath)
-      this.etag = cleanEtag(res.headers.get('ETag'))
-      const lm = res.headers.get('Last-Modified')
-      return {
-        name: choice.name,
-        text: await res.text(),
-        lastModified: lm ? Date.parse(lm) : null,
-        key: this.fileKeyFor(filePath)
-      }
+      return this.adopt(cfg, filePath, res)
     }
+  }
+
+  private get(cfg: DavConfig, filePath: string): Promise<Response> {
+    return dav(this.fileUrl(cfg, filePath), { ...FILE_GET, headers: this.headers(cfg) })
+  }
+
+  // The headers arrive before the text does, and a connection can drop in
+  // between. Nothing is adopted until the text is in hand: a file that is
+  // "open" while the editor is still empty would have the emptiness autosaved
+  // over it, and a fresh ETag would wave that through.
+  private async adopt(cfg: DavConfig, filePath: string, res: Response): Promise<OpenedFile> {
+    const { text, format, convertedFrom } = decodeText(await res.arrayBuffer())
+    this.currentPath = filePath
+    this.cfg = cfg
+    this.etag = cleanEtag(res.headers.get('ETag'))
+    this.format = format
+    localStorage.setItem(LAST_KEY, filePath)
+    const lm = res.headers.get('Last-Modified')
+    return {
+      name: filePath.split('/').pop()!,
+      text,
+      lastModified: lm ? Date.parse(lm) : null,
+      key: this.fileKeyFor(filePath),
+      notice: conversionNotice(convertedFrom)
+    }
+  }
+
+  async reload(): Promise<OpenedFile> {
+    if (!this.currentPath || !this.cfg) throw new Error('no file open')
+    const res = await this.get(this.cfg, this.currentPath)
+    if (!res.ok) throw new Error(`Could not open the file (HTTP ${res.status})`)
+    return this.adopt(this.cfg, this.currentPath, res)
+  }
+
+  async saveCopy(text: string): Promise<string | null> {
+    if (!this.currentPath || !this.cfg) throw new Error('no file open')
+    const slash = this.currentPath.lastIndexOf('/') + 1
+    for (let n = 1; n < 100; n++) {
+      const name = copyName(this.currentPath.slice(slash), n)
+      const res = await dav(this.fileUrl(this.cfg, this.currentPath.slice(0, slash) + name), {
+        method: 'PUT',
+        headers: this.headers(this.cfg, { 'If-None-Match': '*', 'Content-Type': 'text/markdown' }),
+        body: encodeText(text, this.format)
+      })
+      if (res.status === 412) continue // that name is taken
+      if (!res.ok) throw new Error(`Could not save a copy (HTTP ${res.status})`)
+      return name
+    }
+    throw new Error('Could not find a free name for the copy.')
   }
 
   async create(): Promise<OpenedFile | null> {
@@ -190,7 +246,7 @@ export class WebdavProvider implements StorageProvider {
     if (!name) return null
     if (!isTextFile(name)) name += '.md'
     const filePath = sub ? `${sub}/${name}` : name
-    const res = await fetch(this.fileUrl(cfg, filePath), {
+    const res = await dav(this.fileUrl(cfg, filePath), {
       method: 'PUT',
       headers: this.headers(cfg, { 'If-None-Match': '*', 'Content-Type': 'text/markdown' }),
       body: ''
@@ -199,34 +255,26 @@ export class WebdavProvider implements StorageProvider {
     if (!res.ok) throw new Error(`Could not create ${name} (HTTP ${res.status})`)
     this.currentPath = filePath
     this.cfg = cfg
+    this.format = PLAIN
     localStorage.setItem(LAST_KEY, filePath)
     this.etag = cleanEtag(res.headers.get('OC-ETag') ?? res.headers.get('ETag'))
     return { name, text: '', lastModified: Date.now(), key: this.fileKeyFor(filePath) }
   }
 
-  async save(text: string): Promise<void> {
+  async save(text: string, overwrite = false): Promise<void> {
     if (!this.currentPath || !this.cfg) throw new Error('no file open')
     const cfg = this.cfg
     const extra: Record<string, string> = { 'Content-Type': 'text/markdown' }
-    if (this.etag) extra['If-Match'] = this.etag
-    let res = await fetch(this.fileUrl(cfg, this.currentPath), {
-      method: 'PUT', headers: this.headers(cfg, extra), body: text
+    if (this.etag && !overwrite) extra['If-Match'] = this.etag
+    const res = await dav(this.fileUrl(cfg, this.currentPath), {
+      method: 'PUT', headers: this.headers(cfg, extra), body: encodeText(text, this.format)
     })
-    if (res.status === 412) {
-      // File changed on the server since it was read here — realistically an
-      // edit from another device; ask before clobbering. Never ask from a
-      // hidden tab (the browser suppresses the dialog and auto-answers).
-      if (document.hidden) {
-        throw new Error('file changed on the server — draft kept locally')
-      }
-      if (!confirm('The file changed on the server since it was opened here. Overwrite with this version?')) {
-        throw new Error('save cancelled — reopen the file to load the server version')
-      }
-      res = await fetch(this.fileUrl(cfg, this.currentPath), {
-        method: 'PUT', headers: this.headers(cfg, { 'Content-Type': 'text/markdown' }), body: text
-      })
+    // Realistically an edit from another device.
+    if (res.status === 412) throw new ConflictError('The file changed on the server since it was opened here.')
+    if (!res.ok) {
+      const message = `Save failed (HTTP ${res.status})`
+      throw REFUSED.has(res.status) ? new RefusedError(message) : new Error(message)
     }
-    if (!res.ok) throw new Error(`Save failed (HTTP ${res.status})`)
     this.etag = cleanEtag(res.headers.get('OC-ETag') ?? res.headers.get('ETag'))
   }
 
@@ -257,7 +305,7 @@ export class WebdavProvider implements StorageProvider {
       if (!isTextFile(name)) name += '.md'
       if (name === oldName) return null
       const to = dir + name
-      const res = await fetch(this.fileUrl(cfg, from), {
+      const res = await dav(this.fileUrl(cfg, from), {
         method: 'MOVE',
         headers: this.headers(cfg, {
           Destination: new URL(this.fileUrl(cfg, to), location.href).href,
@@ -300,21 +348,12 @@ export class WebdavProvider implements StorageProvider {
     if (!cfg.user || !cfg.password) return null
     const filePath = localStorage.getItem(LAST_KEY)
     if (!filePath) return null
-    const res = await fetch(this.fileUrl(cfg, filePath), { ...FILE_GET, headers: this.headers(cfg) })
+    const res = await this.get(cfg, filePath)
     if (!res.ok) {
       if (res.status === 404) localStorage.removeItem(LAST_KEY) // moved or deleted
       return null
     }
-    this.currentPath = filePath
-    this.cfg = cfg
-    this.etag = cleanEtag(res.headers.get('ETag'))
-    const lm = res.headers.get('Last-Modified')
-    return {
-      name: filePath.split('/').pop()!,
-      text: await res.text(),
-      lastModified: lm ? Date.parse(lm) : null,
-      key: this.fileKeyFor(filePath)
-    }
+    return this.adopt(cfg, filePath, res)
   }
 
   private fileKeyFor(filePath: string): string {

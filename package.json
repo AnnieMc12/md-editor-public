@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build && ln -sfn . dist/editor",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/storage.test.mjs"
   },
   "keywords": [],
   "author": "",

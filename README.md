@@ -12,6 +12,7 @@ Requires Node (installed here via nvm).
 npm install
 npm run dev        # dev server on http://localhost:5173
 npm run build      # type-check + production build into dist/
+npm test           # opening, saving, renaming and conflicts
 ```
 
 `dist/` is fully static — any web server can host it.
@@ -32,7 +33,17 @@ set the phone to *Nextcloud*):
 
 Autosave fires ~2.5 s after typing stops and on tab blur/hide. A local draft
 copy is kept in localStorage as a crash safety net; if the app opens a file and
-finds a newer local draft, it offers to recover it.
+finds a newer local draft, it offers to recover it. A save that fails is tried
+again by itself, waiting longer each time, and right away when the connection
+comes back.
+
+If the file was changed somewhere else since it was opened (another device, a
+sync client), nothing is overwritten. Autosave stops and a panel offers to keep
+both versions, use the other one, or overwrite it. "Decide later" leaves
+autosave off; tap the message in the status bar to choose.
+
+Files that aren't UTF-8 open as Windows-1252 or UTF-16, the status bar says so,
+and they're saved as UTF-8. Windows line endings and byte-order marks are kept.
 
 Because autosave commits accidents just as fast as intentional edits, the
 status bar has an **Undo** button (greyed out when there is nothing to undo) —
