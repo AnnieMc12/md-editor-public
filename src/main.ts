@@ -211,6 +211,7 @@ const view = createEditor(document.getElementById('editor')!, v => {
 
 async function flush(): Promise<void> {
   clearTimeout(saveTimer)
+  savestateEl.title = ''
   if (!provider.hasFile()) return
   if (saving || renaming) {
     savePending = true
@@ -258,8 +259,8 @@ function onSaveError(err: unknown): void {
     return
   }
   if (err instanceof RefusedError) {
-    savestateEl.textContent = 'not saved'
-    alert(`${err.message}. What you’ve written is kept on this device.`)
+    savestateEl.textContent = `not saved — ${err.message.match(/HTTP \d+/)?.[0] ?? 'refused'}`
+    savestateEl.title = `${err.message}. What you’ve written is kept on this device.`
     return
   }
   const wait = RETRY_MS[Math.min(failures, RETRY_MS.length - 1)]
